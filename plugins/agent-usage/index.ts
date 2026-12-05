@@ -2,12 +2,13 @@ type Theme = { fg(color: string, text: string): string };
 type Context = { agent?: { kind: string }; ui: { setWidget(key: string, factory?: (_ui: unknown, theme: Theme) => { render(width: number): string[] }, options?: { placement: 'aboveEditor' }): void } };
 type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
 type Job = { id: string; agent?: string; requests?: number; tokens?: number; cost?: number; resolvedModel?: string; modelOverride?: string; resolvedThinkingLevel?: string };
-type Row = Job & { usage?: Usage; status?: string; timer?: ReturnType<typeof setTimeout> };
+type Row = Job & { usage?: Usage; status?: string; timer?: ReturnType<typeof setTimeout>; toolCallId?: string; resumed?: boolean };
 type Mode = 'full' | 'compact' | 'off';
+type Branch = { row?: Row; children: Map<string, Branch> };
 type Host = {
-  events: { on(event: 'task:subagent:progress', handler: (data: { progress?: Job }) => void): void; on(event: 'task:subagent:lifecycle', handler: (data: { id: string; status: string }) => void): void };
+  events: { on(event: 'task:subagent:progress', handler: (data: { progress?: Job; parentToolCallId?: string }) => void): void; on(event: 'task:subagent:lifecycle', handler: (data: { id: string; agent?: string; status: string; parentToolCallId?: string }) => void): void };
   on(event: 'session_start' | 'session_shutdown', handler: (event: unknown, ctx: Context) => void): void;
-  on(event: 'tool_result', handler: (event: { toolName: string; details?: { results?: Array<Job & { name?: string; exitCode?: number; usage?: Usage }> } }, ctx: Context) => void): void;
+  on(event: 'tool_result', handler: (event: { toolName: string; toolCallId?: string; details?: { results?: Array<Job & { name?: string; exitCode?: number; usage?: Usage }> } }, ctx: Context) => void): void;
   registerCommand(name: string, options: { description: string; handler(args: string): void }): void;
 };
 
@@ -35,11 +36,28 @@ export default function install(pi: Host) {
     ctx.ui.setWidget(panel, (_ui, theme) => ({ render(width) {
       if (width <= 0) return [];
       const limit = (s: string) => s.length <= width ? s : `${s.slice(0, width - 1)}…`;
-      const running = [...rows.values()].filter(row => !row.status).length;
-      const result = mode === 'full' ? [theme.fg('accent', limit(`Subagents · ${running} running`))] : [];
+      const tree: Branch = { children: new Map() };
+      let running = 0;
+      let total: number | undefined;
       for (const row of rows.values()) {
-        const level = Math.min(row.id.split('.').length - 1, 8);
-        const indent = level > 0 ? `${'  '.repeat(level - 1)}└─ ` : '';
+        if (!row.status) running++;
+        const price = row.usage?.cost?.total ?? row.cost;
+        if (price !== undefined && Number.isFinite(price)) total = (total ?? 0) + price;
+        let branch = tree;
+        // More than eight levels are grouped at the deepest displayed level.
+        const parts = row.id.split('.');
+        const path = parts.length > 9 ? [...parts.slice(0, 8), parts.slice(8).join('.')] : parts;
+        for (const part of path) {
+          let child = branch.children.get(part);
+          if (!child) { child = { children: new Map() }; branch.children.set(part, child); }
+          branch = child;
+        }
+        branch.row = row;
+      }
+      const result = mode === 'full'
+        ? [theme.fg('accent', limit(`Subagents · ${running} running · ${rows.size} shown · est. ${cost(total)}`))]
+        : [];
+      const renderRow = (row: Row, indent: string, detailIndent: string) => {
         const model = row.resolvedModel ?? row.modelOverride;
         const label = model && `${clean(model.split('/').at(-1) ?? model)}${row.resolvedThinkingLevel ? `:${clean(row.resolvedThinkingLevel)}` : ''}`;
         const title = `${indent}${clean(row.id)}${row.agent ? ` [${clean(row.agent)}]` : ''}${label ? ` · ${label}` : ''} · ${row.status ?? 'running'}`;
@@ -48,8 +66,18 @@ export default function install(pi: Host) {
         const detail = `${number(row.requests)} req · ${counts} · ${cost(u?.cost?.total ?? row.cost)}`;
         const color = !row.status ? 'accent' : row.status === 'completed' ? 'success' : 'error';
         if (mode === 'compact') result.push(theme.fg(color, limit(`${title} · ${u ? `in ${number(u.input)} / out ${number(u.output)}` : counts} · ${cost(u?.cost?.total ?? row.cost)}`)));
-        else result.push(theme.fg(color, limit(title)), theme.fg('muted', limit(`  ${detail}`)));
+        else result.push(theme.fg(color, limit(title)), theme.fg('muted', limit(`${detailIndent}  ${detail}`)));
       }
+      const visit = (branch: Branch, depth: number, prefix: string, last: boolean) => {
+        const tail = depth === 0 ? prefix : `${prefix}${last ? '   ' : '│  '}`;
+        if (branch.row) renderRow(branch.row, depth === 0 ? '' : `${prefix}${last ? '└─ ' : '├─ '}`, tail);
+        const keys = [...branch.children.keys()].sort();
+        for (let i = 0; i < keys.length; i++) {
+          visit(branch.children.get(keys[i])!, depth + 1, tail, i === keys.length - 1);
+        }
+      };
+      const roots = [...tree.children.keys()].sort();
+      for (let i = 0; i < roots.length; i++) visit(tree.children.get(roots[i])!, 0, '', i === roots.length - 1);
       return result;
     } }), { placement: 'aboveEditor' });
   };
@@ -73,17 +101,27 @@ export default function install(pi: Host) {
   };
   pi.on('session_start', (_event, current) => { ctx = current; clear(); draw(); });
   pi.on('session_shutdown', () => { ctx = undefined; clear(); });
-  pi.events.on('task:subagent:progress', ({ progress }) => {
+  pi.events.on('task:subagent:progress', ({ progress, parentToolCallId }) => {
     if (ctx?.agent?.kind !== 'main' || !progress?.id || removed.has(progress.id)) return;
-    const row = rows.get(progress.id) ?? { id: progress.id };
-    if (row.status) return;
+    const row = rows.get(progress.id) ?? { id: progress.id, toolCallId: parentToolCallId };
+    if (row.status || (parentToolCallId !== undefined && row.resumed && parentToolCallId !== row.toolCallId)) return;
     merge(row, progress);
     rows.set(row.id, row);
     draw();
   });
-  pi.events.on('task:subagent:lifecycle', ({ id, status }) => {
-    if (!['completed', 'failed', 'aborted'].includes(status)) return;
+  pi.events.on('task:subagent:lifecycle', ({ id, agent, status, parentToolCallId }) => {
+    if (ctx?.agent?.kind !== 'main') return;
     const row = rows.get(id);
+    if (status === 'started') {
+      if (row && !row.status) return;
+      const resumed = removed.delete(id) || row?.status !== undefined;
+      clearTimeout(row?.timer);
+      rows.set(id, { id, agent: agent ?? row?.agent, toolCallId: parentToolCallId, resumed });
+      draw();
+      return;
+    }
+    if (!['completed', 'failed', 'aborted'].includes(status)) return;
+    if (parentToolCallId !== undefined && row?.resumed && parentToolCallId !== row.toolCallId) return;
     if (row) { finish(row, status); draw(); }
   });
   pi.on('tool_result', (event, current) => {
@@ -92,6 +130,7 @@ export default function install(pi: Host) {
       const id = result.id || result.name;
       if (!id || removed.has(id)) continue;
       const row = rows.get(id) ?? { id };
+      if (row.resumed && (!row.toolCallId || event.toolCallId !== row.toolCallId)) continue;
       merge(row, result);
       row.usage = result.usage ?? row.usage;
       rows.set(id, row);

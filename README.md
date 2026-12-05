@@ -2,6 +2,8 @@
 
 Two optional terminal widgets for [Oh My Pi](https://github.com/can1357/oh-my-pi). Watch subagent usage in the main session, or keep the current keyboard bindings visible under the editor. Install either one or both.
 
+**[Watch the short demo (MP4)](https://github.com/BlackWizlock/omp-session-widgets/releases/download/v0.1.0/omp-session-widgets-show-and-tell.mp4)** — stock pinned agents and the full widget, on the same synthetic example.
+
 ![Three illustrative states of the subagent usage widget: idle, running and settled](assets/demo.svg)
 
 ## Install
@@ -19,7 +21,7 @@ Install either extension or both. To remove an extension, run `omp plugin uninst
 
 ## Agent usage
 
-Start a `task` subagent. Its row appears above the editor, updates on task progress, and disappears eight seconds after it finishes. Dotted agent IDs are indented to show nesting. Model and effort appear when OMP supplies them. In full mode the panel shows unrounded input, output, cache read and cache write counts when OMP includes that breakdown in a task result. Otherwise it shows OMP's aggregate progress count. Dashes mean unavailable, not zero; displayed costs are OMP estimates, not billing receipts.
+Start a `task` subagent. Its row appears above the editor, updates on task progress, and disappears eight seconds after it finishes. Full mode groups dotted agent IDs into branches, with the parent shown before its children, and sums the estimated cost of visible rows. Model and effort appear when OMP supplies them. In full mode the panel shows unrounded input, output, cache read and cache write counts when OMP includes that breakdown in a task result. Otherwise it shows OMP's aggregate progress count. Dashes mean unavailable, not zero; displayed costs are OMP estimates, not billing receipts.
 
 Use `/agent-usage full`, `/agent-usage compact`, or `/agent-usage off`. With no argument, the command cycles the three modes. A new session starts in full mode. The panel is temporary UI and does not add transcript messages.
 

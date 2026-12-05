@@ -66,6 +66,51 @@ test('a late native result enriches a completed row without restarting or restor
   }
 });
 
+test('a detached resume accepts fresh progress and ignores late events from the original task', () => {
+  const h = host();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    usage(h.api);
+    h.hooks.get('session_start')?.({}, h.context);
+    const life = h.events.get('task:subagent:lifecycle');
+    const progress = h.events.get('task:subagent:progress');
+    life?.({ id: 'Build', status: 'started', parentToolCallId: 'original' });
+    life?.({ id: 'Build', status: 'completed', parentToolCallId: 'original' });
+    mock.timers.tick(8000);
+    life?.({ id: 'Build', status: 'started', detached: true });
+    progress?.({ progress: { id: 'Build', status: 'running', tokens: 47 } });
+    progress?.({ parentToolCallId: 'original', progress: { id: 'Build', status: 'running', tokens: 23 } });
+    life?.({ id: 'Build', status: 'completed', parentToolCallId: 'original' });
+    h.hooks.get('tool_result')?.({ toolName: 'task', toolCallId: 'original', details: { results: [{ id: 'Build', tokens: 23 }] } }, h.context);
+    expect([...h.widgets.values()][0](100).join('\n')).toMatch(/1 running[\s\S]*tokens 47/);
+    life?.({ id: 'Build', status: 'completed', detached: true });
+    mock.timers.tick(8000);
+    expect(h.widgets.size).toBe(0);
+  } finally {
+    h.hooks.get('session_shutdown')?.();
+    mock.timers.reset();
+  }
+});
+
+test('full view keeps out-of-order child updates under their parent and totals visible costs', () => {
+  const h = host();
+  usage(h.api);
+  h.hooks.get('session_start')?.({}, h.context);
+  const progress = h.events.get('task:subagent:progress');
+  for (const [id, cost] of [['Build.Engineer.Tests', 0.003], ['Build.Review', 0.004], ['Build.Engineer', 0.002], ['Build', 0.001]] as const) {
+    progress?.({ progress: { id, cost, status: 'running' } });
+  }
+  const lines = [...h.widgets.values()][0](100);
+  expect(lines[0]).toContain('$0.0100');
+  expect(lines.filter(line => line.includes('Build'))).toEqual([
+    'Build · running',
+    '├─ Build.Engineer · running',
+    '│  └─ Build.Engineer.Tests · running',
+    '└─ Build.Review · running',
+  ]);
+  h.hooks.get('session_shutdown')?.();
+});
+
 test('key hints show effective bindings without the usage plugin and fit narrow terminals', () => {
   const h = host();
   hints(h.api);
