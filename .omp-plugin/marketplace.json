@@ -1,0 +1,8 @@
+{
+  "name": "session-widgets",
+  "owner": { "name": "BlackWizlock" },
+  "plugins": [
+    { "name": "agent-usage", "version": "0.1.0", "description": "See subagent usage in the main session", "source": "./plugins/agent-usage" },
+    { "name": "key-hints", "version": "0.1.0", "description": "Show actual OMP keyboard bindings under the editor", "source": "./plugins/key-hints" }
+  ]
+}
