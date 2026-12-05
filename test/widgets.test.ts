@@ -157,7 +157,11 @@ test.each([['error', 'failed'], ['aborted', 'aborted']] as const)('idle registry
   h.hooks.get('session_shutdown')?.();
 });
 
-test('late parent task failure updates nested settled row without extending expiry or counting child result usage', () => {
+test.each([
+  [{ exitCode: 1 }, 'failed'],
+  [{ exitCode: 0, error: 'failed at finalization' }, 'failed'],
+  [{ exitCode: 0, aborted: true }, 'aborted'],
+] as const)('late parent result %o updates status without extending expiry or counting usage', (nativeOutcome, expected) => {
   const h = host();
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
@@ -171,10 +175,10 @@ test('late parent task failure updates nested settled row without extending expi
     child.status = 'idle';
     change();
     mock.timers.tick(7000);
-    messages.push({ role: 'toolResult', toolName: 'task', details: { results: [{ id: 'Child', exitCode: 1, usage: { input: 999 } }] } });
+    messages.push({ role: 'toolResult', toolName: 'task', details: { results: [{ id: 'Child', ...nativeOutcome, usage: { input: 999 } }] } });
     change();
     const view = [...h.widgets.values()][0](120).join('\n');
-    expect(view).toContain('Child · failed');
+    expect(view).toContain(`Child · ${expected}`);
     expect(view).not.toContain('999');
     mock.timers.tick(1000);
     expect([...h.widgets.values()][0](120).join('\n')).not.toContain('Child');

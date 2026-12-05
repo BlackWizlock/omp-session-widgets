@@ -3,7 +3,7 @@ type Context = { agent?: { kind: string }; ui: { setWidget(key: string, factory?
 type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
 type Job = { id: string; agent?: string; requests?: number; tokens?: number; cost?: number; resolvedModel?: string; modelOverride?: string; resolvedThinkingLevel?: string };
 type RunOrigin = { parentToolCallId?: string; detached?: boolean };
-type NativeResult = Job & { name?: string; exitCode?: number; usage?: Usage };
+type NativeResult = Job & { name?: string; exitCode?: number; aborted?: boolean; error?: string; usage?: Usage };
 type Message = { role: string; usage?: Usage; stopReason?: string; toolName?: string; details?: { results?: NativeResult[] } };
 type AgentRef = {
   id: string; parentId?: string; kind: string; status: string; displayName?: string;
@@ -28,6 +28,10 @@ const panel = 'session-widgets/usage';
 const clean = (text: string) => text.replace(/[^\x20-\x7e]/g, '?');
 const number = (value: number | undefined) => Number.isFinite(value) ? String(value) : '—';
 const cost = (value: number | undefined) => value !== undefined && Number.isFinite(value) ? `$${value.toFixed(4)}` : '—';
+function negativeOutcome(result: NativeResult | undefined) {
+  if (result?.aborted) return 'aborted';
+  if (result?.error || result?.exitCode) return 'failed';
+}
 
 export default function install(pi: Host) {
   let ctx: Context | undefined;
@@ -180,7 +184,7 @@ export default function install(pi: Host) {
           }
         }
         const reason = assistant !== row.previousAssistant ? assistant?.stopReason : undefined;
-        const outcome = nativeResult?.exitCode ? 'failed' : reason === 'error' ? 'failed' : reason === 'aborted' || ref.status === 'aborted' ? 'aborted' : 'completed';
+        const outcome = negativeOutcome(nativeResult) ?? (reason === 'error' ? 'failed' : reason === 'aborted' || ref.status === 'aborted' ? 'aborted' : 'completed');
         const oldStatus = row.status;
         finish(row, outcome);
         if (row.status !== oldStatus) changed = true;
@@ -242,15 +246,16 @@ export default function install(pi: Host) {
       const id = result.id || result.name;
       if (!id || removed.has(id)) continue;
       const row = rows.get(id) ?? { id };
+      const outcome = negativeOutcome(result);
       if (row.registryOwned) {
-        if (!row.resumed && result.exitCode && registry?.list().find(ref => ref.id === id)?.status !== 'running') finish(row, 'failed');
+        if (!row.resumed && outcome && registry?.list().find(ref => ref.id === id)?.status !== 'running') finish(row, outcome);
         continue;
       }
       if (row.resumed && (row.detached || !row.parentToolCallId || event.toolCallId !== row.parentToolCallId)) continue;
       merge(row, result);
       row.usage = result.usage ?? row.usage;
       rows.set(id, row);
-      finish(row, result.exitCode ? 'failed' : 'completed');
+      finish(row, outcome ?? 'completed');
     }
     draw();
   });
