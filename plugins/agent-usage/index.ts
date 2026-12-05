@@ -3,10 +3,19 @@ type Context = { agent?: { kind: string }; ui: { setWidget(key: string, factory?
 type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
 type Job = { id: string; agent?: string; requests?: number; tokens?: number; cost?: number; resolvedModel?: string; modelOverride?: string; resolvedThinkingLevel?: string };
 type RunOrigin = { parentToolCallId?: string; detached?: boolean };
-type Row = Job & RunOrigin & { usage?: Usage; status?: string; timer?: ReturnType<typeof setTimeout>; resumed?: boolean };
+type AgentRef = {
+  id: string; parentId?: string; kind: string; status: string; displayName?: string;
+  session?: { messages?: readonly { role: string; usage?: Usage }[]; model?: { id: string }; thinkingLevel?: string };
+};
+type Registry = { list(): readonly AgentRef[]; onChange(callback: () => void): () => void };
+type Row = Job & RunOrigin & {
+  usage?: Usage; status?: string; timer?: ReturnType<typeof setTimeout>; resumed?: boolean;
+  ancestry?: string[]; registryOwned?: boolean;
+};
 type Mode = 'full' | 'compact' | 'off';
 type Branch = { row?: Row; children: Map<string, Branch> };
 type Host = {
+  pi?: { AgentRegistry?: { global(): Registry }; MAIN_AGENT_ID?: string };
   events: { on(event: 'task:subagent:progress', handler: (data: RunOrigin & { progress?: Job }) => void): void; on(event: 'task:subagent:lifecycle', handler: (data: RunOrigin & { id: string; agent?: string; status: string }) => void): void };
   on(event: 'session_start' | 'session_shutdown', handler: (event: unknown, ctx: Context) => void): void;
   on(event: 'tool_result', handler: (event: { toolName: string; toolCallId?: string; details?: { results?: Array<Job & { name?: string; exitCode?: number; usage?: Usage }> } }, ctx: Context) => void): void;
@@ -46,7 +55,7 @@ export default function install(pi: Host) {
         if (price !== undefined && Number.isFinite(price)) total = (total ?? 0) + price;
         let branch = tree;
         // More than eight levels are grouped at the deepest displayed level.
-        const parts = row.id.split('.');
+        const parts = row.ancestry ?? row.id.split('.');
         const path = parts.length > 9 ? [...parts.slice(0, 8), parts.slice(8).join('.')] : parts;
         for (const part of path) {
           let child = branch.children.get(part);
@@ -100,8 +109,80 @@ export default function install(pi: Host) {
     row.modelOverride = job.modelOverride ?? row.modelOverride;
     row.resolvedThinkingLevel = job.resolvedThinkingLevel ?? row.resolvedThinkingLevel;
   };
-  pi.on('session_start', (_event, current) => { ctx = current; clear(); draw(); });
-  pi.on('session_shutdown', () => { ctx = undefined; clear(); });
+  const registry = pi.pi?.AgentRegistry?.global();
+  const root = pi.pi?.MAIN_AGENT_ID;
+  let unsubscribe: (() => void) | undefined;
+  let refreshTimer: ReturnType<typeof setInterval> | undefined;
+  const refreshRegistry = () => {
+    if (!registry || !root || ctx?.agent?.kind !== 'main') return;
+    const refs = new Map(registry.list().map(ref => [ref.id, ref]));
+    const active = new Set<string>();
+    let changed = false;
+    for (const ref of refs.values()) {
+      if (ref.kind !== 'sub') continue;
+      const previous = rows.get(ref.id);
+      const running = ref.status === 'running';
+      if (!running && (!previous?.registryOwned || previous.status)) continue;
+      const path = [ref.id];
+      let parent = ref.parentId;
+      while (parent && parent !== root && !path.includes(parent)) {
+        path.unshift(parent);
+        parent = refs.get(parent)?.parentId;
+      }
+      if (parent !== root) continue;
+      if (running) active.add(ref.id);
+      const row = previous && !previous.status ? previous : { id: ref.id };
+      if (row !== previous) {
+        clearTimeout(previous?.timer);
+        removed.delete(ref.id);
+        rows.set(ref.id, row);
+        changed = true;
+      }
+      row.ancestry = path;
+      row.registryOwned = true;
+      row.agent ??= ref.displayName;
+      const model = ref.session?.model?.id;
+      const effort = ref.session?.thinkingLevel;
+      if (model && model !== row.resolvedModel) { row.resolvedModel = model; changed = true; }
+      if (effort && effort !== row.resolvedThinkingLevel) { row.resolvedThinkingLevel = effort; changed = true; }
+      let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, total = 0, requests = 0;
+      for (const message of ref.session?.messages ?? []) {
+        if (message.role !== 'assistant' || !message.usage) continue;
+        const u = message.usage;
+        requests++;
+        input += u.input ?? 0; output += u.output ?? 0;
+        cacheRead += u.cacheRead ?? 0; cacheWrite += u.cacheWrite ?? 0;
+        total += u.cost?.total ?? 0;
+      }
+      const prev = row.usage;
+      if (requests && (row.requests !== requests || prev?.input !== input || prev.output !== output ||
+        prev.cacheRead !== cacheRead || prev.cacheWrite !== cacheWrite || prev.cost?.total !== total)) {
+        row.usage = { input, output, cacheRead, cacheWrite, cost: { total } };
+        row.requests = requests;
+        changed = true;
+      }
+    }
+    for (const row of rows.values()) {
+      if (!row.registryOwned || row.status || active.has(row.id)) continue;
+      finish(row, refs.get(row.id)?.status === 'aborted' ? 'aborted' : 'completed');
+      changed = true;
+    }
+    if (changed) draw();
+    if (!active.size) { clearInterval(refreshTimer); refreshTimer = undefined; }
+    else if (!refreshTimer) refreshTimer = setInterval(refreshRegistry, 700);
+  };
+  const stopRegistry = () => { unsubscribe?.(); unsubscribe = undefined; clearInterval(refreshTimer); refreshTimer = undefined; };
+  pi.on('session_start', (_event, current) => {
+    stopRegistry();
+    ctx = current;
+    clear();
+    if (registry && root && ctx.agent?.kind === 'main') {
+      unsubscribe = registry.onChange(refreshRegistry);
+      refreshRegistry();
+    }
+    draw();
+  });
+  pi.on('session_shutdown', () => { stopRegistry(); ctx = undefined; clear(); });
   // IRC resumes can reuse the parent tool call, but their monitor is detached.
   // Native lifecycle events are synchronous; use them, not the original task result, to settle a detached resume.
   const fromOtherRun = (row: Row, origin: RunOrigin) => row.resumed &&
@@ -110,7 +191,7 @@ export default function install(pi: Host) {
   pi.events.on('task:subagent:progress', ({ progress, parentToolCallId, detached }) => {
     if (ctx?.agent?.kind !== 'main' || !progress?.id || removed.has(progress.id)) return;
     const row = rows.get(progress.id) ?? { id: progress.id, parentToolCallId, detached };
-    if (row.status || fromOtherRun(row, { parentToolCallId, detached })) return;
+    if (row.registryOwned || row.status || fromOtherRun(row, { parentToolCallId, detached })) return;
     merge(row, progress);
     rows.set(row.id, row);
     draw();
@@ -118,6 +199,7 @@ export default function install(pi: Host) {
   pi.events.on('task:subagent:lifecycle', ({ id, agent, status, parentToolCallId, detached }) => {
     if (ctx?.agent?.kind !== 'main') return;
     const row = rows.get(id);
+    if (row?.registryOwned) return;
     if (status === 'started') {
       if (row && !row.status) return;
       const resumed = removed.delete(id) || row?.status !== undefined;
@@ -136,6 +218,7 @@ export default function install(pi: Host) {
       const id = result.id || result.name;
       if (!id || removed.has(id)) continue;
       const row = rows.get(id) ?? { id };
+      if (row.registryOwned) continue;
       if (row.resumed && (row.detached || !row.parentToolCallId || event.toolCallId !== row.parentToolCallId)) continue;
       merge(row, result);
       row.usage = result.usage ?? row.usage;

@@ -111,6 +111,38 @@ test('full view keeps out-of-order child updates under their parent and totals v
   h.hooks.get('session_shutdown')?.();
 });
 
+test('registry relations supply nested agents missing from the main bus, with direct usage only', () => {
+  const h = host();
+  mock.timers.enable({ apis: ['setInterval'] });
+  try {
+    const root = { id: 'Main', kind: 'main', status: 'running' };
+    const own = (input: number, cost: number) => ({ role: 'assistant', usage: { input, cost: { total: cost } } });
+    const messages = [own(30, 0.003)];
+    const refs = [
+      root,
+      { id: 'Parent', parentId: 'Main', kind: 'sub', status: 'running', session: { messages: [own(1, 0.001), { role: 'toolResult', usage: { input: 5, cost: { total: 0.005 } } }] } },
+      { id: 'Branch', parentId: 'Parent', kind: 'sub', status: 'running', session: { messages: [own(20, 0.002)] } },
+      { id: 'Leaf', parentId: 'Branch', kind: 'sub', status: 'running', session: { messages } },
+      { id: 'Peer', parentId: 'Parent', kind: 'sub', status: 'running' },
+      { id: 'Unrelated', parentId: 'Elsewhere', kind: 'sub', status: 'running' },
+    ];
+    Object.assign(h.api.pi ?? {}, { MAIN_AGENT_ID: 'Main', AgentRegistry: { global: () => ({ list: () => refs, onChange: () => () => {} }) } });
+    usage(h.api);
+    h.hooks.get('session_start')?.({}, h.context);
+    const view = () => [...h.widgets.values()][0]?.(120).join('\n') ?? '';
+    expect(view()).toMatch(/4 running.*\$0\.0060/);
+    expect(view()).toContain('│  └─ Leaf');
+    expect(view()).not.toContain('Unrelated');
+    messages.push(own(17, 0.004));
+    mock.timers.tick(700);
+    expect(view()).toMatch(/4 running.*\$0\.0100/);
+    expect(view()).toContain('in 47');
+  } finally {
+    h.hooks.get('session_shutdown')?.();
+    mock.timers.reset();
+  }
+});
+
 test('key hints show effective bindings without the usage plugin and fit narrow terminals', () => {
   const h = host();
   hints(h.api);
