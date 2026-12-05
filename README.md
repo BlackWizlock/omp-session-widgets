@@ -15,7 +15,7 @@ In OMP:
 /restart
 ```
 
-The second install is optional. To remove an extension, run `omp plugin uninstall agent-usage@session-widgets` or `omp plugin uninstall key-hints@session-widgets`, then restart OMP. Tested with OMP 19.4.4 on macOS; other versions and terminal hosts are not yet verified.
+Install either extension or both. To remove an extension, run `omp plugin uninstall agent-usage@session-widgets` or `omp plugin uninstall key-hints@session-widgets`, then restart OMP. Tested with OMP 19.4.4 on macOS; other versions and terminal hosts are not yet verified.
 
 ## Agent usage
 

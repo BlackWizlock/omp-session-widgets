@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { mock } from 'node:test';
 import usage from '../plugins/agent-usage/index';
 import hints from '../plugins/key-hints/index';
 
@@ -29,8 +30,11 @@ test('agent panel hides when empty, shows nested progress and uses native result
   usage(h.api);
   h.hooks.get('session_start')?.({}, h.context);
   expect(h.widgets.size).toBe(0);
-  h.events.get('task:subagent:progress')?.({ progress: { id: 'Build.Spec', agent: 'scout', requests: 2, tokens: 3700, resolvedModel: 'test/demo', resolvedThinkingLevel: 'low' } });
+  h.events.get('task:subagent:progress')?.({ progress: { id: 'Build.Spec', agent: 'scout', status: 'running', requests: 1, tokens: 100 } });
+  h.events.get('task:subagent:progress')?.({ progress: { id: 'Build.Spec', agent: 'scout', status: 'running', requests: 2, tokens: 3700, resolvedModel: 'test/demo', resolvedThinkingLevel: 'low' } });
   expect([...h.widgets.values()][0](100).join('\n')).toMatch(/└─ Build\.Spec.*demo:low/);
+  expect([...h.widgets.values()][0](100).join('\n')).toContain('1 running');
+  expect([...h.widgets.values()][0](100).join('\n')).toContain('tokens 3700');
   h.hooks.get('tool_result')?.({ toolName: 'task', details: { results: [{ id: 'Build.Spec', usage: { input: 3100, output: 600, cacheRead: 2000, cacheWrite: 10, cost: { total: 0.0123 } } }] } }, h.context);
   const render = [...h.widgets.values()][0];
   expect(render(110).join('\n')).toContain('in 3100 · out 600 · cache read 2000 · cache write 10');
@@ -38,6 +42,28 @@ test('agent panel hides when empty, shows nested progress and uses native result
   h.commands.get('agent-usage')?.handler('off', h.context);
   expect(h.widgets.size).toBe(0);
   h.hooks.get('session_shutdown')?.();
+});
+
+test('a late native result enriches a completed row without restarting or restoring it', () => {
+  const h = host();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    usage(h.api);
+    h.hooks.get('session_start')?.({}, h.context);
+    h.events.get('task:subagent:progress')?.({ progress: { id: 'Summary', requests: 1 } });
+    h.events.get('task:subagent:lifecycle')?.({ id: 'Summary', status: 'completed' });
+    mock.timers.tick(7000);
+    const result = { toolName: 'task', details: { results: [{ id: 'Summary', resolvedModel: 'test/demo', resolvedThinkingLevel: 'high' }] } };
+    h.hooks.get('tool_result')?.(result, h.context);
+    expect([...h.widgets.values()][0](100).join('\n')).toContain('demo:high');
+    mock.timers.tick(1000);
+    expect(h.widgets.size).toBe(0);
+    h.hooks.get('tool_result')?.(result, h.context);
+    expect(h.widgets.size).toBe(0);
+  } finally {
+    h.hooks.get('session_shutdown')?.();
+    mock.timers.reset();
+  }
 });
 
 test('key hints show effective bindings without the usage plugin and fit narrow terminals', () => {

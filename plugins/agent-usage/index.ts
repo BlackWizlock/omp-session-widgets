@@ -5,7 +5,7 @@ type Job = { id: string; agent?: string; requests?: number; tokens?: number; cos
 type Row = Job & { usage?: Usage; status?: string; timer?: ReturnType<typeof setTimeout> };
 type Mode = 'full' | 'compact' | 'off';
 type Host = {
-  events: { on(event: 'task:subagent:progress', handler: (data: { progress?: Job }) => void): void; on(event: 'task:subagent:lifecycle', handler: (data: { id: string; status: string }) => void): void; emit(event: string, data: object): void };
+  events: { on(event: 'task:subagent:progress', handler: (data: { progress?: Job }) => void): void; on(event: 'task:subagent:lifecycle', handler: (data: { id: string; status: string }) => void): void };
   on(event: 'session_start' | 'session_shutdown', handler: (event: unknown, ctx: Context) => void): void;
   on(event: 'tool_result', handler: (event: { toolName: string; details?: { results?: Array<Job & { name?: string; exitCode?: number; usage?: Usage }> } }, ctx: Context) => void): void;
   registerCommand(name: string, options: { description: string; handler(args: string): void }): void;
@@ -14,19 +14,20 @@ type Host = {
 const panel = 'session-widgets/usage';
 const clean = (text: string) => text.replace(/[^\x20-\x7e]/g, '?');
 const number = (value: number | undefined) => Number.isFinite(value) ? String(value) : '—';
-const cost = (value: number | undefined) => Number.isFinite(value) ? `$${value!.toFixed(4)}` : '—';
+const cost = (value: number | undefined) => value !== undefined && Number.isFinite(value) ? `$${value.toFixed(4)}` : '—';
 
 export default function install(pi: Host) {
   let ctx: Context | undefined;
   let mode: Mode = 'full';
   const rows = new Map<string, Row>();
+  const removed = new Set<string>();
   const clear = () => {
     for (const row of rows.values()) clearTimeout(row.timer);
     rows.clear();
+    removed.clear();
   };
   const draw = () => {
     if (ctx?.agent?.kind !== 'main') return;
-    pi.events.emit('session-widgets:usage-mode', { mode });
     if (!rows.size || mode === 'off') {
       ctx.ui.setWidget(panel, undefined);
       return;
@@ -53,17 +54,31 @@ export default function install(pi: Host) {
     } }), { placement: 'aboveEditor' });
   };
   const finish = (row: Row, status: string) => {
+    if (row.status) return;
     row.status = status;
-    clearTimeout(row.timer);
-    row.timer = setTimeout(() => { rows.delete(row.id); draw(); }, 8000);
+    row.timer = setTimeout(() => {
+      rows.delete(row.id);
+      removed.add(row.id);
+      draw();
+    }, 8000);
+  };
+  const merge = (row: Row, job: Job) => {
+    row.agent = job.agent ?? row.agent;
+    row.requests = job.requests ?? row.requests;
+    row.tokens = job.tokens ?? row.tokens;
+    row.cost = job.cost ?? row.cost;
+    row.resolvedModel = job.resolvedModel ?? row.resolvedModel;
+    row.modelOverride = job.modelOverride ?? row.modelOverride;
+    row.resolvedThinkingLevel = job.resolvedThinkingLevel ?? row.resolvedThinkingLevel;
   };
   pi.on('session_start', (_event, current) => { ctx = current; clear(); draw(); });
   pi.on('session_shutdown', () => { ctx = undefined; clear(); });
   pi.events.on('task:subagent:progress', ({ progress }) => {
-    if (ctx?.agent?.kind !== 'main' || !progress?.id) return;
-    const row = rows.get(progress.id);
-    if (row?.status) return;
-    rows.set(progress.id, { ...row, ...progress });
+    if (ctx?.agent?.kind !== 'main' || !progress?.id || removed.has(progress.id)) return;
+    const row = rows.get(progress.id) ?? { id: progress.id };
+    if (row.status) return;
+    merge(row, progress);
+    rows.set(row.id, row);
     draw();
   });
   pi.events.on('task:subagent:lifecycle', ({ id, status }) => {
@@ -75,14 +90,12 @@ export default function install(pi: Host) {
     if (current.agent?.kind !== 'main' || event.toolName !== 'task' || !Array.isArray(event.details?.results)) return;
     for (const result of event.details.results) {
       const id = result.id || result.name;
-      if (!id) continue;
+      if (!id || removed.has(id)) continue;
       const row = rows.get(id) ?? { id };
-      row.agent = result.agent ?? row.agent;
-      row.requests = result.requests ?? row.requests;
-      row.tokens = result.tokens ?? row.tokens;
+      merge(row, result);
       row.usage = result.usage ?? row.usage;
       rows.set(id, row);
-      finish(row, row.status ?? (result.exitCode ? 'failed' : 'completed'));
+      finish(row, result.exitCode ? 'failed' : 'completed');
     }
     draw();
   });
