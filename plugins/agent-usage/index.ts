@@ -2,11 +2,12 @@ type Theme = { fg(color: string, text: string): string };
 type Context = { agent?: { kind: string }; ui: { setWidget(key: string, factory?: (_ui: unknown, theme: Theme) => { render(width: number): string[] }, options?: { placement: 'aboveEditor' }): void } };
 type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
 type Job = { id: string; agent?: string; requests?: number; tokens?: number; cost?: number; resolvedModel?: string; modelOverride?: string; resolvedThinkingLevel?: string };
-type Row = Job & { usage?: Usage; status?: string; timer?: ReturnType<typeof setTimeout>; toolCallId?: string; resumed?: boolean };
+type RunOrigin = { parentToolCallId?: string; detached?: boolean };
+type Row = Job & RunOrigin & { usage?: Usage; status?: string; timer?: ReturnType<typeof setTimeout>; resumed?: boolean };
 type Mode = 'full' | 'compact' | 'off';
 type Branch = { row?: Row; children: Map<string, Branch> };
 type Host = {
-  events: { on(event: 'task:subagent:progress', handler: (data: { progress?: Job; parentToolCallId?: string }) => void): void; on(event: 'task:subagent:lifecycle', handler: (data: { id: string; agent?: string; status: string; parentToolCallId?: string }) => void): void };
+  events: { on(event: 'task:subagent:progress', handler: (data: RunOrigin & { progress?: Job }) => void): void; on(event: 'task:subagent:lifecycle', handler: (data: RunOrigin & { id: string; agent?: string; status: string }) => void): void };
   on(event: 'session_start' | 'session_shutdown', handler: (event: unknown, ctx: Context) => void): void;
   on(event: 'tool_result', handler: (event: { toolName: string; toolCallId?: string; details?: { results?: Array<Job & { name?: string; exitCode?: number; usage?: Usage }> } }, ctx: Context) => void): void;
   registerCommand(name: string, options: { description: string; handler(args: string): void }): void;
@@ -101,27 +102,32 @@ export default function install(pi: Host) {
   };
   pi.on('session_start', (_event, current) => { ctx = current; clear(); draw(); });
   pi.on('session_shutdown', () => { ctx = undefined; clear(); });
-  pi.events.on('task:subagent:progress', ({ progress, parentToolCallId }) => {
+  // IRC resumes can reuse the parent tool call, but their monitor is detached.
+  // Native lifecycle events are synchronous; use them, not the original task result, to settle a detached resume.
+  const fromOtherRun = (row: Row, origin: RunOrigin) => row.resumed &&
+    ((origin.parentToolCallId !== undefined && origin.parentToolCallId !== row.parentToolCallId) ||
+      Boolean(origin.detached) !== Boolean(row.detached));
+  pi.events.on('task:subagent:progress', ({ progress, parentToolCallId, detached }) => {
     if (ctx?.agent?.kind !== 'main' || !progress?.id || removed.has(progress.id)) return;
-    const row = rows.get(progress.id) ?? { id: progress.id, toolCallId: parentToolCallId };
-    if (row.status || (parentToolCallId !== undefined && row.resumed && parentToolCallId !== row.toolCallId)) return;
+    const row = rows.get(progress.id) ?? { id: progress.id, parentToolCallId, detached };
+    if (row.status || fromOtherRun(row, { parentToolCallId, detached })) return;
     merge(row, progress);
     rows.set(row.id, row);
     draw();
   });
-  pi.events.on('task:subagent:lifecycle', ({ id, agent, status, parentToolCallId }) => {
+  pi.events.on('task:subagent:lifecycle', ({ id, agent, status, parentToolCallId, detached }) => {
     if (ctx?.agent?.kind !== 'main') return;
     const row = rows.get(id);
     if (status === 'started') {
       if (row && !row.status) return;
       const resumed = removed.delete(id) || row?.status !== undefined;
       clearTimeout(row?.timer);
-      rows.set(id, { id, agent: agent ?? row?.agent, toolCallId: parentToolCallId, resumed });
+      rows.set(id, { id, agent: agent ?? row?.agent, parentToolCallId, detached, resumed });
       draw();
       return;
     }
     if (!['completed', 'failed', 'aborted'].includes(status)) return;
-    if (parentToolCallId !== undefined && row?.resumed && parentToolCallId !== row.toolCallId) return;
+    if (row && fromOtherRun(row, { parentToolCallId, detached })) return;
     if (row) { finish(row, status); draw(); }
   });
   pi.on('tool_result', (event, current) => {
@@ -130,7 +136,7 @@ export default function install(pi: Host) {
       const id = result.id || result.name;
       if (!id || removed.has(id)) continue;
       const row = rows.get(id) ?? { id };
-      if (row.resumed && (!row.toolCallId || event.toolCallId !== row.toolCallId)) continue;
+      if (row.resumed && (row.detached || !row.parentToolCallId || event.toolCallId !== row.parentToolCallId)) continue;
       merge(row, result);
       row.usage = result.usage ?? row.usage;
       rows.set(id, row);

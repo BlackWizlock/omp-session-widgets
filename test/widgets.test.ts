@@ -66,7 +66,7 @@ test('a late native result enriches a completed row without restarting or restor
   }
 });
 
-test('a detached resume accepts fresh progress and ignores late events from the original task', () => {
+test.each([undefined, 'original'])('a detached resume (%s) ignores late events from the original task', (resumeToolCallId) => {
   const h = host();
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
@@ -77,13 +77,13 @@ test('a detached resume accepts fresh progress and ignores late events from the 
     life?.({ id: 'Build', status: 'started', parentToolCallId: 'original' });
     life?.({ id: 'Build', status: 'completed', parentToolCallId: 'original' });
     mock.timers.tick(8000);
-    life?.({ id: 'Build', status: 'started', detached: true });
-    progress?.({ progress: { id: 'Build', status: 'running', tokens: 47 } });
+    life?.({ id: 'Build', status: 'started', detached: true, parentToolCallId: resumeToolCallId });
+    progress?.({ detached: true, parentToolCallId: resumeToolCallId, progress: { id: 'Build', status: 'running', tokens: 47 } });
     progress?.({ parentToolCallId: 'original', progress: { id: 'Build', status: 'running', tokens: 23 } });
     life?.({ id: 'Build', status: 'completed', parentToolCallId: 'original' });
     h.hooks.get('tool_result')?.({ toolName: 'task', toolCallId: 'original', details: { results: [{ id: 'Build', tokens: 23 }] } }, h.context);
     expect([...h.widgets.values()][0](100).join('\n')).toMatch(/1 running[\s\S]*tokens 47/);
-    life?.({ id: 'Build', status: 'completed', detached: true });
+    life?.({ id: 'Build', status: 'completed', detached: true, parentToolCallId: resumeToolCallId });
     mock.timers.tick(8000);
     expect(h.widgets.size).toBe(0);
   } finally {
