@@ -3,14 +3,16 @@ type Context = { agent?: { kind: string }; ui: { setWidget(key: string, factory?
 type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
 type Job = { id: string; agent?: string; requests?: number; tokens?: number; cost?: number; resolvedModel?: string; modelOverride?: string; resolvedThinkingLevel?: string };
 type RunOrigin = { parentToolCallId?: string; detached?: boolean };
+type NativeResult = Job & { name?: string; exitCode?: number; usage?: Usage };
+type Message = { role: string; usage?: Usage; stopReason?: string; toolName?: string; details?: { results?: NativeResult[] } };
 type AgentRef = {
   id: string; parentId?: string; kind: string; status: string; displayName?: string;
-  session?: { messages?: readonly { role: string; usage?: Usage }[]; model?: { id: string }; thinkingLevel?: string };
+  session?: { messages?: readonly Message[]; model?: { id: string }; thinkingLevel?: string };
 };
 type Registry = { list(): readonly AgentRef[]; onChange(callback: () => void): () => void };
 type Row = Job & RunOrigin & {
   usage?: Usage; status?: string; timer?: ReturnType<typeof setTimeout>; resumed?: boolean;
-  ancestry?: string[]; registryOwned?: boolean;
+  ancestry?: string[]; registryOwned?: boolean; parentMessageStart?: number; previousAssistant?: Message;
 };
 type Mode = 'full' | 'compact' | 'off';
 type Branch = { row?: Row; children: Map<string, Branch> };
@@ -18,7 +20,7 @@ type Host = {
   pi?: { AgentRegistry?: { global(): Registry }; MAIN_AGENT_ID?: string };
   events: { on(event: 'task:subagent:progress', handler: (data: RunOrigin & { progress?: Job }) => void): void; on(event: 'task:subagent:lifecycle', handler: (data: RunOrigin & { id: string; agent?: string; status: string }) => void): void };
   on(event: 'session_start' | 'session_shutdown', handler: (event: unknown, ctx: Context) => void): void;
-  on(event: 'tool_result', handler: (event: { toolName: string; toolCallId?: string; details?: { results?: Array<Job & { name?: string; exitCode?: number; usage?: Usage }> } }, ctx: Context) => void): void;
+  on(event: 'tool_result', handler: (event: { toolName: string; toolCallId?: string; details?: { results?: NativeResult[] } }, ctx: Context) => void): void;
   registerCommand(name: string, options: { description: string; handler(args: string): void }): void;
 };
 
@@ -92,7 +94,10 @@ export default function install(pi: Host) {
     } }), { placement: 'aboveEditor' });
   };
   const finish = (row: Row, status: string) => {
-    if (row.status) return;
+    if (row.status) {
+      if (row.status === 'completed' && status !== 'completed') row.status = status;
+      return;
+    }
     row.status = status;
     row.timer = setTimeout(() => {
       rows.delete(row.id);
@@ -122,7 +127,7 @@ export default function install(pi: Host) {
       if (ref.kind !== 'sub') continue;
       const previous = rows.get(ref.id);
       const running = ref.status === 'running';
-      if (!running && (!previous?.registryOwned || previous.status)) continue;
+      if (!running && !previous?.registryOwned) continue;
       const path = [ref.id];
       let parent = ref.parentId;
       while (parent && parent !== root && !path.includes(parent)) {
@@ -131,10 +136,13 @@ export default function install(pi: Host) {
       }
       if (parent !== root) continue;
       if (running) active.add(ref.id);
-      const row = previous && !previous.status ? previous : { id: ref.id };
+      const row = previous && !previous.status ? previous : running ? { id: ref.id } as Row : previous!;
       if (row !== previous) {
         clearTimeout(previous?.timer);
-        removed.delete(ref.id);
+        const resumed = removed.delete(ref.id) || previous?.status !== undefined;
+        row.resumed = resumed;
+        row.parentMessageStart = refs.get(ref.parentId ?? '')?.session?.messages?.length ?? 0;
+        row.previousAssistant = resumed ? ref.session?.messages?.findLast(message => message.role === 'assistant') : undefined;
         rows.set(ref.id, row);
         changed = true;
       }
@@ -161,6 +169,22 @@ export default function install(pi: Host) {
         row.requests = requests;
         changed = true;
       }
+      if (!running) {
+        const assistant = ref.session?.messages?.findLast(message => message.role === 'assistant');
+        const parentMessages = refs.get(ref.parentId ?? '')?.session?.messages ?? [];
+        let nativeResult: NativeResult | undefined;
+        for (let i = parentMessages.length - 1; i >= (row.parentMessageStart ?? 0) && !nativeResult; i--) {
+          const message = parentMessages[i];
+          if (message.role === 'toolResult' && message.toolName === 'task') {
+            nativeResult = message.details?.results?.find(result => (result.id || result.name) === ref.id);
+          }
+        }
+        const reason = assistant !== row.previousAssistant ? assistant?.stopReason : undefined;
+        const outcome = nativeResult?.exitCode ? 'failed' : reason === 'error' ? 'failed' : reason === 'aborted' || ref.status === 'aborted' ? 'aborted' : 'completed';
+        const oldStatus = row.status;
+        finish(row, outcome);
+        if (row.status !== oldStatus) changed = true;
+      }
     }
     for (const row of rows.values()) {
       if (!row.registryOwned || row.status || active.has(row.id)) continue;
@@ -168,7 +192,7 @@ export default function install(pi: Host) {
       changed = true;
     }
     if (changed) draw();
-    if (!active.size) { clearInterval(refreshTimer); refreshTimer = undefined; }
+    if (!active.size && ![...rows.values()].some(row => row.registryOwned)) { clearInterval(refreshTimer); refreshTimer = undefined; }
     else if (!refreshTimer) refreshTimer = setInterval(refreshRegistry, 700);
   };
   const stopRegistry = () => { unsubscribe?.(); unsubscribe = undefined; clearInterval(refreshTimer); refreshTimer = undefined; };
@@ -218,7 +242,10 @@ export default function install(pi: Host) {
       const id = result.id || result.name;
       if (!id || removed.has(id)) continue;
       const row = rows.get(id) ?? { id };
-      if (row.registryOwned) continue;
+      if (row.registryOwned) {
+        if (!row.resumed && result.exitCode && registry?.list().find(ref => ref.id === id)?.status !== 'running') finish(row, 'failed');
+        continue;
+      }
       if (row.resumed && (row.detached || !row.parentToolCallId || event.toolCallId !== row.parentToolCallId)) continue;
       merge(row, result);
       row.usage = result.usage ?? row.usage;

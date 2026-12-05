@@ -143,6 +143,97 @@ test('registry relations supply nested agents missing from the main bus, with di
   }
 });
 
+test.each([['error', 'failed'], ['aborted', 'aborted']] as const)('idle registry uses latest assistant %s outcome', (stopReason, expected) => {
+  const h = host();
+  const messages = [{ role: 'assistant', stopReason: 'stop', usage: { input: 4 } }, { role: 'assistant', stopReason, usage: { input: 6 } }];
+  const child = { id: 'Child', parentId: 'Main', kind: 'sub', status: 'running', session: { messages } };
+  let change = () => {};
+  Object.assign(h.api.pi ?? {}, { MAIN_AGENT_ID: 'Main', AgentRegistry: { global: () => ({ list: () => [{ id: 'Main', kind: 'main', status: 'running' }, child], onChange: (fn: () => void) => { change = fn; return () => {}; } }) } });
+  usage(h.api);
+  h.hooks.get('session_start')?.({}, h.context);
+  child.status = 'idle';
+  change();
+  expect([...h.widgets.values()][0](100).join('\n')).toContain(`Child · ${expected}`);
+  h.hooks.get('session_shutdown')?.();
+});
+
+test('late parent task failure updates nested settled row without extending expiry or counting child result usage', () => {
+  const h = host();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const messages: Array<Record<string, unknown>> = [{ role: 'assistant', usage: { input: 5 } }];
+    const parent = { id: 'Parent', parentId: 'Main', kind: 'sub', status: 'running', session: { messages } };
+    const child = { id: 'Child', parentId: 'Parent', kind: 'sub', status: 'running', session: { messages: [{ role: 'assistant', usage: { input: 7 } }] } };
+    let change = () => {};
+    Object.assign(h.api.pi ?? {}, { MAIN_AGENT_ID: 'Main', AgentRegistry: { global: () => ({ list: () => [{ id: 'Main', kind: 'main', status: 'running' }, parent, child], onChange: (fn: () => void) => { change = fn; return () => {}; } }) } });
+    usage(h.api);
+    h.hooks.get('session_start')?.({}, h.context);
+    child.status = 'idle';
+    change();
+    mock.timers.tick(7000);
+    messages.push({ role: 'toolResult', toolName: 'task', details: { results: [{ id: 'Child', exitCode: 1, usage: { input: 999 } }] } });
+    change();
+    const view = [...h.widgets.values()][0](120).join('\n');
+    expect(view).toContain('Child · failed');
+    expect(view).not.toContain('999');
+    mock.timers.tick(1000);
+    expect([...h.widgets.values()][0](120).join('\n')).not.toContain('Child');
+  } finally {
+    h.hooks.get('session_shutdown')?.();
+    mock.timers.reset();
+  }
+});
+
+test('an active registry resume ignores an old parent failure', () => {
+  const h = host();
+  const messages: Array<Record<string, unknown>> = [{ role: 'toolResult', toolName: 'task', details: { results: [{ id: 'Child', exitCode: 1 }] } }];
+  const child = { id: 'Child', parentId: 'Parent', kind: 'sub', status: 'running', session: { messages: [{ role: 'assistant', stopReason: 'error' }] } };
+  Object.assign(h.api.pi ?? {}, { MAIN_AGENT_ID: 'Main', AgentRegistry: { global: () => ({ list: () => [{ id: 'Main', kind: 'main', status: 'running' }, { id: 'Parent', parentId: 'Main', kind: 'sub', status: 'running', session: { messages } }, child], onChange: () => () => {} }) } });
+  usage(h.api);
+  h.hooks.get('session_start')?.({}, h.context);
+  expect([...h.widgets.values()][0](100).join('\n')).toContain('Child · running');
+  h.hooks.get('session_shutdown')?.();
+});
+
+test('late native failure corrects a completed event row without extending its expiry', () => {
+  const h = host();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    usage(h.api);
+    h.hooks.get('session_start')?.({}, h.context);
+    h.events.get('task:subagent:progress')?.({ progress: { id: 'Build' } });
+    h.events.get('task:subagent:lifecycle')?.({ id: 'Build', status: 'completed' });
+    mock.timers.tick(7000);
+    h.hooks.get('tool_result')?.({ toolName: 'task', details: { results: [{ id: 'Build', exitCode: 1 }] } }, h.context);
+    expect([...h.widgets.values()][0](100).join('\n')).toContain('Build · failed');
+    mock.timers.tick(1000);
+    expect(h.widgets.size).toBe(0);
+  } finally {
+    h.hooks.get('session_shutdown')?.();
+    mock.timers.reset();
+  }
+});
+
+test('resumed registry row ignores old assistant and parent failure after it becomes idle', () => {
+  const h = host();
+  const messages = [{ role: 'assistant', stopReason: 'error' }];
+  const parentMessages = [{ role: 'toolResult', toolName: 'task', details: { results: [{ id: 'Child', exitCode: 1 }] } }];
+  const child = { id: 'Child', parentId: 'Parent', kind: 'sub', status: 'running', session: { messages } };
+  let change = () => {};
+  Object.assign(h.api.pi ?? {}, { MAIN_AGENT_ID: 'Main', AgentRegistry: { global: () => ({ list: () => [{ id: 'Main', kind: 'main', status: 'running' }, { id: 'Parent', parentId: 'Main', kind: 'sub', status: 'running', session: { messages: parentMessages } }, child], onChange: (fn: () => void) => { change = fn; return () => {}; } }) } });
+  usage(h.api);
+  h.hooks.get('session_start')?.({}, h.context);
+  child.status = 'idle';
+  change();
+  child.status = 'running';
+  change();
+  expect([...h.widgets.values()][0](100).join('\n')).toContain('Child · running');
+  child.status = 'idle';
+  change();
+  expect([...h.widgets.values()][0](100).join('\n')).toContain('Child · completed');
+  h.hooks.get('session_shutdown')?.();
+});
+
 test('key hints show effective bindings without the usage plugin and fit narrow terminals', () => {
   const h = host();
   hints(h.api);
